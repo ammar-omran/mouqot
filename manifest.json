@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "devarch.mouqot",
+  "name": "Mouqot",
+  "version": "0.1.0",
+  "author": "devarch",
+  "license": "MIT",
+  "description": "Weekly time budgeting in the Omarchy bar: tasks with a weekly target, custom day partitions, a live timer for the current task, and per-day remaining averages. Weeks run Friday to Thursday and reset every Friday.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Mouqot",
+    "description": "Weekly task time budgets with partitions, a live timer, and per-day remaining averages",
+    "category": "Time",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}

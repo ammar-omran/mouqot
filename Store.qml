@@ -1,0 +1,430 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "MouqotModel.js" as Model
+
+// Owns Mouqot state: one JSON file under XDG_STATE_HOME, watched so every
+// bar instance (one per monitor) converges on the same data. The running
+// timer persists `startedAt` epoch ms, so elapsed time stays honest across
+// shell restarts; the 1s tick only advances derived labels and performs
+// the Friday rollover (commit the session to the old week, then clear it).
+Item {
+  id: root
+
+  readonly property string home: Quickshell.env("HOME") || ""
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || home + "/.local/state")
+    + "/omarchy/mouqot"
+  readonly property string statePath: stateDir + "/state.json"
+
+  property var state: Model.defaultState()
+  property int rev: 0
+  property bool loaded: false
+  property bool dirReady: false
+  property string lastRaw: ""
+
+  // Tick clock. `todayKey`/`minuteKey` are strings, so they only notify
+  // when the value actually changes (midnight / next minute) — derived
+  // views therefore do not rebuild every second.
+  property real nowMs: Date.now()
+  readonly property string todayKey: Model.dateKey(new Date(nowMs))
+  readonly property string minuteKey: {
+    var d = new Date(nowMs)
+    return Model.fmtHM(d.getHours() * 60 + d.getMinutes())
+  }
+  readonly property int todayIdx: Model.weekIndexForDay(new Date(nowMs).getDay())
+  readonly property bool isLastDay: todayIdx === 6
+
+  // ---- derived views ------------------------------------------------------
+
+  readonly property string weekKey: Model.weekKeyForDate(new Date(nowMs))
+  readonly property string prevWeekKey: Model.prevWeekKey(weekKey)
+  readonly property string weekRange: Model.weekRangeText(weekKey)
+  readonly property string prevWeekRange: Model.weekRangeText(prevWeekKey)
+
+  readonly property var partitions: { var r = root.rev; return root.state.partitions }
+  readonly property var currentPartition: {
+    var m = root.minuteKey; var r = root.rev
+    return Model.currentPartition(root.state.partitions, new Date(root.nowMs))
+  }
+
+  function decorate(views) {
+    var active = root.state.active
+    for (var i = 0; i < views.length; i++) {
+      views[i].isActive = !!active && views[i].id === active.taskId
+      views[i].activeRunning = views[i].isActive && !!active.startedAt
+      views[i].color = Model.TASK_COLORS[views[i].colorIndex]
+    }
+    return views
+  }
+
+  readonly property var taskViews: {
+    var r = root.rev; var d = root.todayKey
+    return root.decorate(Model.taskViews(root.state, new Date(root.nowMs)))
+  }
+  readonly property var prevViews: {
+    var r = root.rev; var d = root.todayKey
+    var archived = root.decorate(Model.taskViews(root.state, new Date(root.nowMs), root.prevWeekKey))
+    var out = []
+    for (var i = 0; i < archived.length; i++)
+      if (archived[i].consumedSec > 0) out.push(archived[i])
+    return out
+  }
+  readonly property var overall: {
+    var r = root.rev; var d = root.todayKey
+    return Model.overallOf(Model.taskViews(root.state, new Date(root.nowMs)))
+  }
+  readonly property var todayViews: {
+    var out = []
+    var all = root.taskViews
+    for (var i = 0; i < all.length; i++) if (all[i].scheduledToday) out.push(all[i])
+    return out
+  }
+  readonly property int todayAvgSec: {
+    var r = root.rev; var d = root.todayKey
+    return Model.todayAvgSec(Model.taskViews(root.state, new Date(root.nowMs)))
+  }
+  readonly property int nowAvgSec: {
+    var r = root.rev; var d = root.todayKey; var cp = root.currentPartition
+    if (!cp) return 0
+    var sum = 0
+    var views = Model.taskViews(root.state, new Date(root.nowMs))
+    for (var i = 0; i < views.length; i++)
+      if (views[i].partitionIdsToday.indexOf(cp.id) >= 0) sum += views[i].avgPerDaySec
+    return sum
+  }
+  // Sum of every task's per-day average: the fallback bar figure on days
+  // when nothing is scheduled.
+  readonly property int overallAvgSec: {
+    var r = root.rev; var d = root.todayKey
+    var views = Model.taskViews(root.state, new Date(root.nowMs))
+    var sum = 0
+    for (var i = 0; i < views.length; i++) sum += views[i].avgPerDaySec
+    return sum
+  }
+
+  readonly property string activeTaskId: root.state.active ? root.state.active.taskId : ""
+  readonly property bool activeRunning: !!root.state.active && !!root.state.active.startedAt
+  readonly property bool hasActive: !!root.state.active
+  property int sessionElapsedSec: 0
+
+  function activeView() {
+    var views = root.taskViews
+    for (var i = 0; i < views.length; i++)
+      if (views[i].id === root.activeTaskId) return views[i]
+    return null
+  }
+
+  function shortName(name, limit) {
+    var s = String(name || "")
+    return s.length > limit ? s.slice(0, limit - 1) + "…" : s
+  }
+
+  // Bar label (horizontal): running timer first, then what today owes. The
+  // current-partition average takes precedence when we are inside a block
+  // that has scheduled work. Vertical bars show only the glyph (BarWidget).
+  readonly property string barLabel: {
+    var elapsed = root.sessionElapsedSec
+    var views = root.taskViews
+    if (views.length === 0) return "Mouqot"
+    var parts = []
+    // Nerd Font private-use glyphs (fa-play / fa-pause / fa-clock): the
+    // geometric shapes ▶ ❚ ◷ are not reliably in the bar font.
+    var clockGlyph = "\uf017 "
+    if (root.hasActive) {
+      var view = root.activeView()
+      var glyph = root.activeRunning ? "\uf04b " : "\uf04c "
+      if (view) parts.push(glyph + root.shortName(view.name, 10) + " " + Model.fmtClock(elapsed))
+    }
+    if (root.todayAvgSec > 0) {
+      var prefix = parts.length > 0 ? "" : clockGlyph
+      parts.push(prefix + Model.fmtHoursShort(root.todayAvgSec) + " today")
+    } else if (parts.length === 0 && root.currentPartition && root.nowAvgSec > 0) {
+      parts.push(clockGlyph + Model.fmtHoursShort(root.nowAvgSec) + " left")
+    } else if (parts.length === 0 && root.overallAvgSec > 0) {
+      parts.push(clockGlyph + Model.fmtHoursShort(root.overallAvgSec) + "/day")
+    }
+    if (parts.length === 0) parts.push(root.currentPartition ? root.currentPartition.name : "Mouqot")
+    return parts.join(" · ")
+  }
+
+  readonly property string tooltipText: {
+    var r = root.rev; var el = root.sessionElapsedSec
+    var lines = ["Mouqot — " + root.weekRange + " (day " + (root.todayIdx + 1) + "/7)"]
+    if (root.hasActive) {
+      var view = root.activeView()
+      if (view) lines.push((root.activeRunning ? "Running: " : "Paused: ") + view.name
+        + "  " + Model.fmtClock(el))
+    }
+    var today = root.todayViews
+    if (today.length === 0) {
+      lines.push("Nothing scheduled today")
+    } else {
+      for (var i = 0; i < today.length && i < 6; i++) {
+        var t = today[i]
+        lines.push(root.shortName(t.name, 18) + " — " + Model.fmtHoursShort(t.remainingSec)
+          + " left (" + Model.fmtHoursShort(t.avgPerDaySec) + "/day)")
+      }
+      if (today.length > 6) lines.push("+" + (today.length - 6) + " more…")
+    }
+    return lines.join("\n")
+  }
+
+  // ---- persistence --------------------------------------------------------
+
+  function cloneState() {
+    return JSON.parse(JSON.stringify(root.state))
+  }
+
+  function applyState(state) {
+    root.state = state
+    root.rev++
+    root.sessionElapsedSec = root.elapsedNowSec()
+  }
+
+  function applyRaw(raw) {
+    var text = String(raw || "")
+    if (text === root.lastRaw) return
+    root.lastRaw = text
+    var parsed = null
+    if (text.trim() !== "") {
+      try { parsed = JSON.parse(text) } catch (e) {
+        console.warn("mouqot: state file is not valid JSON, using defaults:", e)
+      }
+    }
+    root.loaded = true
+    root.applyState(Model.normalizeState(parsed))
+  }
+
+  function scheduleSave() {
+    if (!root.loaded || !root.dirReady) return
+    saveTimer.restart()
+  }
+
+  function flushSave() {
+    if (!root.loaded || !root.dirReady) return
+    saveTimer.stop()
+    var text = JSON.stringify(root.state, null, 2) + "\n"
+    root.lastRaw = text
+    stateFile.setText(text)
+  }
+
+  // Assign a mutated clone, bump the revision, persist. `now` flushes
+  // immediately (timer transitions and deletes should survive a crash).
+  function commitState(next, immediate) {
+    root.state = next
+    root.rev++
+    root.sessionElapsedSec = root.elapsedNowSec()
+    if (immediate) root.flushSave()
+    else root.scheduleSave()
+  }
+
+  Timer {
+    id: saveTimer
+    interval: 300
+    repeat: false
+    onTriggered: root.flushSave()
+  }
+
+  FileView {
+    id: stateFile
+    path: root.statePath
+    watchChanges: true
+    atomicWrites: true
+    printErrors: false
+    onLoaded: root.applyRaw(text())
+    onLoadFailed: {
+      if (!root.loaded) {
+        root.loaded = true
+        root.applyState(Model.normalizeState(null))
+        root.scheduleSave()
+      }
+    }
+    onFileChanged: reload()
+  }
+
+  Process {
+    id: mkdirProc
+    command: ["mkdir", "-p", root.stateDir]
+    onExited: function(exitCode) {
+      root.dirReady = true
+      stateFile.reload()
+      // If nothing loaded shortly after the directory appeared, the file
+      // genuinely does not exist yet: persist the seeded defaults.
+      initTimer.restart()
+    }
+  }
+
+  Timer {
+    id: initTimer
+    interval: 400
+    repeat: false
+    onTriggered: {
+      if (!root.loaded) {
+        root.loaded = true
+        root.applyState(Model.normalizeState(null))
+      }
+      root.scheduleSave()
+    }
+  }
+
+  // ---- tick / rollover ----------------------------------------------------
+
+  Timer {
+    id: tickTimer
+    interval: 1000
+    running: true
+    repeat: true
+    onTriggered: {
+      root.nowMs = Date.now()
+      root.checkRollover()
+      root.sessionElapsedSec = root.elapsedNowSec()
+    }
+  }
+
+  function checkNow() {
+    root.nowMs = Date.now()
+    root.checkRollover()
+    root.sessionElapsedSec = root.elapsedNowSec()
+  }
+
+  function elapsedNowSec() {
+    var a = root.state.active
+    if (!a) return 0
+    var sec = a.accumulatedSec || 0
+    if (a.startedAt) sec += Math.max(0, Math.floor((Date.now() - a.startedAt) / 1000))
+    return sec
+  }
+
+  function creditSession(state, active) {
+    var sec = active.accumulatedSec || 0
+    if (active.startedAt)
+      sec += Math.max(0, Math.floor((Date.now() - active.startedAt) / 1000))
+    if (sec <= 0 || !active.taskId) return
+    var weekKey = active.weekKey || Model.weekKeyForDate(new Date())
+    if (!state.weeks[weekKey]) state.weeks[weekKey] = {}
+    state.weeks[weekKey][active.taskId] = (state.weeks[weekKey][active.taskId] || 0) + sec
+  }
+
+  function checkRollover() {
+    var a = root.state.active
+    var key = Model.weekKeyForDate(new Date())
+    if (a && a.weekKey && a.weekKey !== key) {
+      var next = root.cloneState()
+      root.creditSession(next, next.active)
+      next.active = null
+      root.commitState(next, true)
+    } else if (a && !a.weekKey) {
+      var stamped = root.cloneState()
+      stamped.active.weekKey = key
+      root.commitState(stamped, false)
+    }
+  }
+
+  // ---- operations ---------------------------------------------------------
+
+  function taskExists(state, id) {
+    for (var i = 0; i < state.tasks.length; i++)
+      if (state.tasks[i].id === id) return true
+    return false
+  }
+
+  function upsertTask(task, consumedSec) {
+    var next = root.cloneState()
+    var found = -1
+    for (var i = 0; i < next.tasks.length; i++)
+      if (next.tasks[i].id === task.id) found = i
+    if (found >= 0) next.tasks[found] = task
+    else next.tasks.push(task)
+    if (consumedSec !== undefined && consumedSec !== null && consumedSec >= 0) {
+      var key = Model.weekKeyForDate(new Date())
+      if (!next.weeks[key]) next.weeks[key] = {}
+      if (consumedSec > 0) next.weeks[key][task.id] = Math.floor(consumedSec)
+      else delete next.weeks[key][task.id]
+    }
+    root.commitState(next, false)
+  }
+
+  function deleteTask(id) {
+    var next = root.cloneState()
+    if (next.active && next.active.taskId === id) next.active = null
+    next.tasks = next.tasks.filter(function(t) { return t.id !== id })
+    for (var key in next.weeks) delete next.weeks[key][id]
+    root.commitState(next, true)
+  }
+
+  function savePartitions(list) {
+    var next = root.cloneState()
+    var clean = []
+    var ids = {}
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i]
+      var id = String(p.id || Model.newId("p"))
+      var entry = {
+        id: id,
+        name: String(p.name || "Partition").slice(0, 40),
+        start: String(p.start),
+        end: String(p.end)
+      }
+      clean.push(entry)
+      ids[id] = true
+    }
+    next.partitions = clean
+    for (var j = 0; j < next.tasks.length; j++) {
+      var schedule = next.tasks[j].schedule || []
+      next.tasks[j].schedule = schedule.filter(function(s) { return ids[s.partitionId] })
+    }
+    root.commitState(next, true)
+  }
+
+  // Start, pause, resume, or switch the holding task. Switching credits
+  // the outgoing session to its week before the new one begins.
+  function toggleTask(id) {
+    if (!root.taskExists(root.state, id)) return
+    var key = Model.weekKeyForDate(new Date())
+    var next = root.cloneState()
+    var a = next.active
+    if (a && a.taskId === id && a.weekKey === key) {
+      if (a.startedAt) {
+        a.accumulatedSec = root.elapsedNowSec()
+        a.startedAt = null
+      } else {
+        a.startedAt = Date.now()
+      }
+    } else {
+      if (a) root.creditSession(next, a)
+      next.active = {
+        taskId: id,
+        startedAt: Date.now(),
+        accumulatedSec: 0,
+        weekKey: key
+      }
+    }
+    root.commitState(next, true)
+  }
+
+  function pauseOrResume() {
+    if (!root.state.active) return
+    root.toggleTask(root.state.active.taskId)
+  }
+
+  function stopActive() {
+    if (!root.state.active) return
+    var next = root.cloneState()
+    root.creditSession(next, next.active)
+    next.active = null
+    root.commitState(next, true)
+  }
+
+  function logMinutes(id, minutes) {
+    if (!root.taskExists(root.state, id)) return
+    var next = root.cloneState()
+    var key = Model.weekKeyForDate(new Date())
+    if (!next.weeks[key]) next.weeks[key] = {}
+    var value = Math.max(0, (next.weeks[key][id] || 0) + Math.round(minutes) * 60)
+    if (value > 0) next.weeks[key][id] = value
+    else delete next.weeks[key][id]
+    root.commitState(next, false)
+  }
+
+  Component.onCompleted: mkdirProc.running = true
+}
