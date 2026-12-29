@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ammar-omran.mouqot",
   "name": "Mouqot",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "author": "ammar-omran",
   "license": "MIT",
   "description": "Weekly time budgeting using the timeboxing technique, in the Omarchy bar: tasks with a weekly target placed into custom day partitions, a live timer for the current task, and per-day remaining averages. Weeks run Friday to Thursday and reset every Friday.",
