@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "MouqotModel.js" as Model
 
@@ -11,9 +12,9 @@ Item {
   id: root
 
   required property var view
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property color dim: Qt.darker(foreground, 1.55)
-  property color urgent: Color.urgent
+  property color urgent: Commons.Color.urgent
   property string fontFamily: Style.font.family
   property int sessionElapsedSec: 0
   property bool showActions: true
@@ -100,13 +101,13 @@ Item {
             width: todayLabel.implicitWidth + Style.space(10)
             height: todayLabel.implicitHeight + Style.space(3)
             radius: Style.cornerRadius
-            color: Util.alpha(Color.accent, root.isActive ? 0.35 : 0.18)
+            color: Util.alpha(Commons.Color.accent, root.isActive ? 0.35 : 0.18)
             anchors.verticalCenter: parent.verticalCenter
             Text {
               id: todayLabel
               anchors.centerIn: parent
               text: "TODAY"
-              color: Color.accent
+              color: Commons.Color.accent
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -133,7 +134,7 @@ Item {
           width: parent.width
           textFormat: Text.PlainText
           text: Model.fmtDuration(root.view.remainingSec) + " left"
-          color: root.view.remainingSec > 0 ? root.foreground : Color.accent
+          color: root.view.remainingSec > 0 ? root.foreground : Commons.Color.accent
           font.family: root.fontFamily
           font.pixelSize: Style.font.subtitle
           font.bold: true
@@ -163,7 +164,7 @@ Item {
         width: parent.width * root.view.pct
         height: parent.height
         radius: height / 2
-        color: root.overdueBad ? root.urgent : Color.accent
+        color: root.overdueBad ? root.urgent : Commons.Color.accent
       }
     }
 

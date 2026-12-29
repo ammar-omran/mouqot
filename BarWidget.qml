@@ -81,13 +81,13 @@ BarWidget {
   IpcHandler {
     target: "ammar-omran.mouqot"
 
-    function refresh(): void { root.broadcast("refresh") }
-    function open(): void { root.open() }
-    function close(): void { root.close() }
-    function show(): void { root.open() }
-    function hide(): void { root.close() }
-    function toggle(): void { root.togglePanel() }
-    function partitions(): void { root.broadcast("openPartitions") }
+    function refresh() { root.broadcast("refresh") }
+    function open() { root.open() }
+    function close() { root.close() }
+    function show() { root.open() }
+    function hide() { root.close() }
+    function toggle() { root.togglePanel() }
+    function partitions() { root.broadcast("openPartitions") }
   }
 
   WidgetButton {

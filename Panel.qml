@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "MouqotModel.js" as Model
 
@@ -20,8 +21,8 @@ Panel {
   property var store: null
   readonly property var barIdentity: hostWidget || root
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -418,7 +419,7 @@ Panel {
                   width: parent.width * root.overallV.pct
                   height: parent.height
                   radius: height / 2
-                  color: Color.accent
+                  color: Commons.Color.accent
                 }
               }
             }
@@ -453,7 +454,7 @@ Panel {
               height: implicitHeight
               radius: Style.cornerRadius
               color: root.activeView && root.activeView.activeRunning
-                ? Util.alpha(Color.accent, 0.14)
+                ? Util.alpha(Commons.Color.accent, 0.14)
                 : Util.alpha(root.foreground, 0.07)
 
               Column {
@@ -490,7 +491,7 @@ Panel {
                     id: activeStateText
                     textFormat: Text.PlainText
                     text: root.activeView && root.activeView.activeRunning ? "RUNNING" : "PAUSED"
-                    color: root.activeView && root.activeView.activeRunning ? Color.accent : root.dim
+                    color: root.activeView && root.activeView.activeRunning ? Commons.Color.accent : root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     font.bold: true
@@ -944,7 +945,7 @@ Panel {
                       width: Style.space(72)
                       textFormat: Text.PlainText
                       text: Model.DAY_SHORT[dayRow.dayVal] + (dayRow.dayVal === root.todayJsDay ? " •" : "")
-                      color: dayRow.dayVal === root.todayJsDay ? Color.accent : root.foreground
+                      color: dayRow.dayVal === root.todayJsDay ? Commons.Color.accent : root.foreground
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.bodySmall
                       font.bold: true
