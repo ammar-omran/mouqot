@@ -260,6 +260,10 @@ Panel {
       root.partError = "Keep at least one partition."
       return
     }
+    if (root.pDrafts.length > Model.MAX_PARTITIONS) {
+      root.partError = "At most " + Model.MAX_PARTITIONS + " partitions."
+      return
+    }
     for (var i = 0; i < root.pDrafts.length; i++) {
       var p = root.pDrafts[i]
       if (String(p.name || "").trim() === "") {

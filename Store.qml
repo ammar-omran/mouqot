@@ -33,6 +33,7 @@ Item {
   property var currentPublish: null
   property string verifyOutput: ""
   property int verifyAttempts: 0
+  property var pendingRmList: []
 
   property var state: Model.defaultState()
   property int rev: 0
@@ -272,8 +273,11 @@ Item {
     console.warn("mouqot: " + root.corruptReason
       + " — original preserved, saving paused until the state file parses again")
     if (transition && backup) {
-      backupProc.command = ["cp", "--", root.statePath,
-        root.stateDir + "/state.json.corrupt.bak"]
+      // Bounded copy: the file may have grown since the capped read
+      // that detected the corruption, so never copy it whole.
+      backupProc.command = ["sh", "-c",
+        "head -c " + (Model.MAX_STATE_BYTES + 1) + " -- \"$1\" > \"$2\"",
+        "_", root.statePath, root.stateDir + "/state.json.corrupt.bak"]
       backupProc.running = true
     }
   }
@@ -385,6 +389,11 @@ Item {
     var text = JSON.stringify(out, null, 2) + "\n"
     item.bytes = root.byteLength(text)
     root.lastRaw = text
+    if (item.bytes > Model.MAX_STATE_BYTES) {
+      // Never publish a state our own reader would reject as oversized.
+      console.warn("mouqot: serialized state exceeds size cap — not publishing")
+      return
+    }
     root.startPublish(item, text)
   }
 
@@ -411,6 +420,10 @@ Item {
   }
 
   function discardPublish(item) {
+    if (rmProc.running) {
+      root.pendingRmList.push(item.staging)
+      return
+    }
     rmProc.command = ["rm", "-f", "--", item.staging]
     rmProc.running = true
   }
@@ -431,10 +444,17 @@ Item {
       root.finishPublish()
       return
     }
+    // Under the lock: a missing file publishes freely; an existing
+    // file must first validate (bounded read parses as a JSON object,
+    // with jq fail-closed if unavailable) — only then is its gen
+    // (legacy files without one count as 0) compared to the base.
+    // Unreadable/malformed/oversized current state aborts with exit 4
+    // and is left exactly as found.
     publishProc.command = ["flock", "-x", root.lockPath, "sh", "-c",
-      "cur=$(head -c " + (Model.MAX_STATE_BYTES + 1) + " -- \"$1\" 2>/dev/null | sed -n 's/^[[:space:]]*\"gen\": \\([0-9][0-9]*\\).*/\\1/p' | head -1); "
-      + "[ -z \"$cur\" ] && cur=0; "
-      + "if [ \"$cur\" = \"$3\" ]; then mv -- \"$2\" \"$1\"; else rm -f -- \"$2\"; exit 3; fi",
+      "if [ ! -e \"$1\" ]; then mv -- \"$2\" \"$1\"; else "
+      + "cur=$(head -c " + (Model.MAX_STATE_BYTES + 1) + " -- \"$1\" 2>/dev/null | jq -r 'if type==\"object\" then (.gen // 0) else empty end' 2>/dev/null); "
+      + "if [ -z \"$cur\" ]; then rm -f -- \"$2\"; exit 4; fi; "
+      + "if [ \"$cur\" = \"$3\" ]; then mv -- \"$2\" \"$1\"; else rm -f -- \"$2\"; exit 3; fi; fi",
       "_", root.statePath, item.staging, String(item.baseGen)]
     publishProc.running = true
   }
@@ -446,6 +466,11 @@ Item {
         root.persistedGen = item.newGen
         if (root.state) root.state.gen = item.newGen
       }
+    } else if (exitCode === 4) {
+      // Current on-disk state failed validation (unreadable, malformed,
+      // wrong shape, or oversized): the publish script left it and the
+      // staging file untouched-aside; the poll marks it corrupt.
+      console.warn("mouqot: current state file failed validation — not publishing (original preserved)")
     } else if (exitCode !== 3) {
       // exit 3 = stale base generation: another instance won the race
       // and the poll will reload its content — no warning needed.
@@ -568,6 +593,11 @@ Item {
     onExited: function(exitCode) {
       if (exitCode !== 0)
         console.warn("mouqot: could not remove staging file (exit " + exitCode + ")")
+      if (root.pendingRmList.length > 0) {
+        var staging = root.pendingRmList.shift()
+        rmProc.command = ["rm", "-f", "--", staging]
+        rmProc.running = true
+      }
     }
   }
 
@@ -647,13 +677,25 @@ Item {
     var found = -1
     for (var i = 0; i < next.tasks.length; i++)
       if (next.tasks[i].id === task.id) found = i
-    if (found >= 0) next.tasks[found] = task
-    else next.tasks.push(task)
+    if (found < 0 && next.tasks.length >= Model.MAX_TASKS) {
+      console.warn("mouqot: task cap reached — not adding another task")
+      return
+    }
+    var cleanTask = {
+      id: String(task.id).slice(0, Model.MAX_ID_LEN),
+      name: String(task.name || "").slice(0, 80),
+      weeklyMinutes: Model.clampInt(task.weeklyMinutes, 0, 60480, 0),
+      colorIndex: Model.clampInt(task.colorIndex, 0, Model.TASK_COLORS.length - 1, 0),
+      schedule: (task.schedule || []).slice(0, Model.MAX_SCHEDULE_SLOTS)
+    }
+    if (found >= 0) next.tasks[found] = cleanTask
+    else next.tasks.push(cleanTask)
     if (consumedSec !== undefined && consumedSec !== null && consumedSec >= 0) {
       var key = Model.weekKeyForDate(new Date())
       if (!next.weeks[key]) next.weeks[key] = {}
-      if (consumedSec > 0) next.weeks[key][task.id] = Math.floor(consumedSec)
-      else delete next.weeks[key][task.id]
+      var clamped = Math.min(Model.MAX_WEEKLY_SEC, Math.floor(consumedSec))
+      if (clamped > 0) next.weeks[key][cleanTask.id] = clamped
+      else delete next.weeks[key][cleanTask.id]
     }
     root.commitState(next, false)
   }
@@ -670,7 +712,8 @@ Item {
     var next = root.cloneState()
     var clean = []
     var ids = {}
-    for (var i = 0; i < list.length; i++) {
+    var limit = Math.min(list.length, Model.MAX_PARTITIONS)
+    for (var i = 0; i < limit; i++) {
       var p = list[i]
       var id = String(p.id || Model.newId("p"))
       var entry = {
@@ -734,7 +777,8 @@ Item {
     var next = root.cloneState()
     var key = Model.weekKeyForDate(new Date())
     if (!next.weeks[key]) next.weeks[key] = {}
-    var value = Math.max(0, (next.weeks[key][id] || 0) + Math.round(minutes) * 60)
+    var value = Math.min(Model.MAX_WEEKLY_SEC,
+      Math.max(0, (next.weeks[key][id] || 0) + Math.round(minutes) * 60))
     if (value > 0) next.weeks[key][id] = value
     else delete next.weeks[key][id]
     root.commitState(next, false)
