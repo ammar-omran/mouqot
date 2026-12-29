@@ -1,9 +1,13 @@
 # Mouqot — weekly time budgets for the Omarchy bar
 
-A bar widget + popup for budgeting your time in **Friday–Thursday weeks**.
+A bar widget + popup for **timeboxing** your week in **Friday–Thursday
+weeks**, using the timeboxing technique: each task's weekly target is
+placed into named blocks of the day (partitions) on specific weekdays.
 Each task has a weekly target (e.g. `10h/week`); work is tracked against
 it with a live timer and manual logs, and the remaining work is averaged
 over the days you still have to do it.
+
+![Mouqot panel — live timer, week progress, and a task scheduled into today's partition](preview.png)
 
 ## Concepts
 
@@ -71,31 +75,32 @@ over. Hand-editing is safe — values are coerced on load.
 ## IPC & keybinding
 
 ```sh
-omarchy-shell devarch.mouqot toggle      # open/close the panel
-omarchy-shell devarch.mouqot partitions  # open the partitions editor
-omarchy-shell devarch.mouqot refresh     # re-check rollover/clock
+omarchy-shell ammar-omran.mouqot toggle      # open/close the panel
+omarchy-shell ammar-omran.mouqot partitions  # open the partitions editor
+omarchy-shell ammar-omran.mouqot refresh     # re-check rollover/clock
 ```
 
 Optional Hyprland binding in `~/.config/hypr/bindings.lua`
 (check first that no default uses it):
 
 ```lua
-o.bind("SUPER + CTRL + M", "Mouqot", "omarchy-shell devarch.mouqot toggle")
+o.bind("SUPER + CTRL + M", "Mouqot", "omarchy-shell ammar-omran.mouqot toggle")
 ```
 
 ## Install / remove
 
-Installed at `~/.config/omarchy/plugins/devarch.mouqot/` and enabled in
+Installed at `~/.config/omarchy/plugins/ammar-omran.mouqot/` and enabled in
 the left bar section (after Workspaces). Move it with e.g.
-`omarchy bar move devarch.mouqot --section center`, disable with
-`omarchy plugin disable devarch.mouqot`, remove the folder to uninstall
+`omarchy bar move ammar-omran.mouqot --section center`, disable with
+`omarchy plugin disable ammar-omran.mouqot`, remove the folder to uninstall
 (state file remains until you delete it).
 
 ## Files
 
 | file | role |
 |------|------|
-| `manifest.json` | plugin manifest (`devarch.mouqot`, kind `bar-widget`) |
+| `preview.png` | panel screenshot (above) |
+| `manifest.json` | plugin manifest (`ammar-omran.mouqot`, kind `bar-widget`) |
 | `BarWidget.qml` | bar label, click actions, IPC, hosts the panel |
 | `Panel.qml` | popup: timer card, task list, task & partition editors |
 | `Store.qml` | state file IO, 1s tick, Friday rollover, timer ops |

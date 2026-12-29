@@ -11,8 +11,8 @@ import "MouqotModel.js" as Model
 // instances converge on the same state file through the store.
 Panel {
   id: root
-  moduleName: "devarch.mouqot"
-  ipcTarget: "devarch.mouqot"
+  moduleName: "ammar-omran.mouqot"
+  ipcTarget: "ammar-omran.mouqot"
   manageIpc: false
 
   property var anchorItem: null

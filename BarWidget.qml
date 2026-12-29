@@ -12,7 +12,7 @@ import qs.Ui
 // pattern) and forwards the open/close/opened contract the bar needs.
 BarWidget {
   id: root
-  moduleName: "devarch.mouqot"
+  moduleName: "ammar-omran.mouqot"
 
   Store {
     id: store
@@ -79,7 +79,7 @@ BarWidget {
   }
 
   IpcHandler {
-    target: "devarch.mouqot"
+    target: "ammar-omran.mouqot"
 
     function refresh(): void { root.broadcast("refresh") }
     function open(): void { root.open() }
