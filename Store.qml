@@ -20,7 +20,19 @@ Item {
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || home + "/.local/state")
     + "/omarchy/mouqot"
   readonly property string statePath: stateDir + "/state.json"
-  readonly property string tempPath: stateDir + "/.state.json.tmp"
+  readonly property string lockPath: stateDir + "/.state.lock"
+  // Identity of this Store instance (one per monitor). Staging files
+  // are private to an instance and to a single save, so concurrent
+  // instances can never move or delete each other's pending writes.
+  readonly property string instanceId: Model.newId("i")
+  property int saveSeq: 0
+  // Generation last loaded from (or successfully published to) disk.
+  property int persistedGen: 0
+  property bool publishBusy: false
+  property bool saveAgain: false
+  property var currentPublish: null
+  property string verifyOutput: ""
+  property int verifyAttempts: 0
 
   property var state: Model.defaultState()
   property int rev: 0
@@ -198,6 +210,7 @@ Item {
 
   function applyState(state) {
     root.state = state
+    root.persistedGen = Number(state.gen) || 0
     root.rev++
     root.sessionElapsedSec = root.elapsedNowSec()
   }
@@ -355,13 +368,100 @@ Item {
   function flushSave() {
     if (!root.loaded || !root.dirReady || root.corrupt) return
     saveTimer.stop()
-    var text = JSON.stringify(root.state, null, 2) + "\n"
+    if (root.publishBusy) {
+      // One publish in flight per instance: coalesce into a single
+      // follow-up save of the then-current state (fresh base gen).
+      root.saveAgain = true
+      return
+    }
+    var out = root.cloneState()
+    var item = {
+      staging: root.stateDir + "/.state.tmp-" + root.instanceId + "-" + (++root.saveSeq),
+      baseGen: root.persistedGen,
+      newGen: root.persistedGen + 1,
+      bytes: 0
+    }
+    out.gen = item.newGen
+    var text = JSON.stringify(out, null, 2) + "\n"
+    item.bytes = root.byteLength(text)
     root.lastRaw = text
+    root.startPublish(item, text)
+  }
+
+  // Publish pipeline: stage the bytes, verify the staged write landed
+  // complete, then rename under an exclusive flock only if the on-disk
+  // generation is still the base this save was built on. A stale
+  // instance (another monitor saved first) aborts instead of
+  // clobbering newer state; the stat poll resyncs it afterwards.
+  function startPublish(item, text) {
+    root.publishBusy = true
+    root.currentPublish = item
+    root.verifyAttempts = 0
+    writeView.path = item.staging
     writeView.setText(text)
-    Qt.callLater(function() {
-      mvProc.command = ["mv", "--", root.tempPath, root.statePath]
-      mvProc.running = true
-    })
+    root.verifyStaging()
+  }
+
+  // setText lands asynchronously, so poll the staging size until the
+  // full expected byte count is on disk (or attempts run out).
+  function verifyStaging() {
+    root.verifyOutput = ""
+    verifyProc.command = ["stat", "-c", "%s", "--", root.currentPublish.staging]
+    verifyProc.running = true
+  }
+
+  function discardPublish(item) {
+    rmProc.command = ["rm", "-f", "--", item.staging]
+    rmProc.running = true
+  }
+
+  function onVerifyResult(exitCode) {
+    var item = root.currentPublish
+    if (!item) return
+    var size = parseInt(String(root.verifyOutput || "").trim(), 10)
+    if (exitCode !== 0 || size !== item.bytes) {
+      if (root.verifyAttempts < 25) {
+        root.verifyAttempts++
+        verifyTimer.restart()
+        return
+      }
+      console.warn("mouqot: staged write incomplete (expected " + item.bytes
+        + " bytes, exit " + exitCode + ") — not publishing")
+      root.discardPublish(item)
+      root.finishPublish()
+      return
+    }
+    publishProc.command = ["flock", "-x", root.lockPath, "sh", "-c",
+      "cur=$(head -c " + (Model.MAX_STATE_BYTES + 1) + " -- \"$1\" 2>/dev/null | sed -n 's/^[[:space:]]*\"gen\": \\([0-9][0-9]*\\).*/\\1/p' | head -1); "
+      + "[ -z \"$cur\" ] && cur=0; "
+      + "if [ \"$cur\" = \"$3\" ]; then mv -- \"$2\" \"$1\"; else rm -f -- \"$2\"; exit 3; fi",
+      "_", root.statePath, item.staging, String(item.baseGen)]
+    publishProc.running = true
+  }
+
+  function onPublishResult(exitCode) {
+    var item = root.currentPublish
+    if (exitCode === 0) {
+      if (item) {
+        root.persistedGen = item.newGen
+        if (root.state) root.state.gen = item.newGen
+      }
+    } else if (exitCode !== 3) {
+      // exit 3 = stale base generation: another instance won the race
+      // and the poll will reload its content — no warning needed.
+      console.warn("mouqot: could not publish state file (exit " + exitCode + ")")
+      if (item) root.discardPublish(item)
+    }
+    root.finishPublish()
+  }
+
+  function finishPublish() {
+    root.currentPublish = null
+    root.publishBusy = false
+    if (root.saveAgain) {
+      root.saveAgain = false
+      root.flushSave()
+    }
   }
 
   // Assign a mutated clone, bump the revision, persist. `now` flushes
@@ -381,10 +481,10 @@ Item {
     onTriggered: root.flushSave()
   }
 
-  // Write-only FileView onto the scratch temp path (started empty,
-  // pointed at tempPath once the directory exists and any stale temp
-  // was removed). It never points at the state file itself, so it can
-  // never buffer that file; the mv in flushSave publishes atomically.
+  // Write-only FileView used to stage each save into that save's
+  // private staging file (path assigned per publish). It never points
+  // at the state file itself, so it can never buffer that file; the
+  // flock publish in onVerifyResult renames the staging file over it.
   FileView {
     id: writeView
     path: ""
@@ -404,15 +504,6 @@ Item {
         return
       }
       root.dirReady = true
-      rmTempProc.running = true
-    }
-  }
-
-  Process {
-    id: rmTempProc
-    command: ["rm", "-f", "--", root.tempPath]
-    onExited: function(exitCode) {
-      writeView.path = root.tempPath
       root.startStat()
     }
   }
@@ -452,10 +543,31 @@ Item {
   }
 
   Process {
-    id: mvProc
+    id: verifyProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.verifyOutput = text
+    }
+    onExited: function(exitCode) { root.onVerifyResult(exitCode) }
+  }
+
+  Timer {
+    id: verifyTimer
+    interval: 100
+    repeat: false
+    onTriggered: if (root.currentPublish) root.verifyStaging()
+  }
+
+  Process {
+    id: publishProc
+    onExited: function(exitCode) { root.onPublishResult(exitCode) }
+  }
+
+  Process {
+    id: rmProc
     onExited: function(exitCode) {
       if (exitCode !== 0)
-        console.warn("mouqot: could not publish state file (exit " + exitCode + ")")
+        console.warn("mouqot: could not remove staging file (exit " + exitCode + ")")
     }
   }
 

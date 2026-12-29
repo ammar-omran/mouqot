@@ -292,6 +292,7 @@ function seedPartitions() {
 function defaultState() {
   return {
     version: 1,
+    gen: 0,
     weekStartDay: WEEK_START_DAY,
     partitions: seedPartitions(),
     tasks: [],
@@ -392,6 +393,11 @@ function normalizeState(raw) {
       state.weeks[weekKey] = clean
     }
   }
+
+  // Persisted generation, bumped on every successful publish. The
+  // store's flock publish compares it against the base generation a
+  // save was built on, so a stale instance cannot clobber newer state.
+  state.gen = clampInt(raw.gen, 0, 2147483647, 0)
 
   state.active = null
   var a = raw.active
