@@ -3,11 +3,16 @@ import Quickshell
 import Quickshell.Io
 import "MouqotModel.js" as Model
 
-// Owns Mouqot state: one JSON file under XDG_STATE_HOME, watched so every
-// bar instance (one per monitor) converges on the same data. The running
-// timer persists `startedAt` epoch ms, so elapsed time stays honest across
-// shell restarts; the 1s tick only advances derived labels and performs
-// the Friday rollover (commit the session to the old week, then clear it).
+// Owns Mouqot state: one JSON file under XDG_STATE_HOME. A stat
+// signature poll (size + mtime) notices external changes so every bar
+// instance (one per monitor) converges on the same data; reads are
+// capped at MAX_STATE_BYTES + 1 bytes via `head`, so a file that grows
+// or is replaced after the stat check can never be buffered whole.
+// Writes go to a scratch file that is atomically renamed over the
+// state file. The running timer persists `startedAt` epoch ms, so
+// elapsed time stays honest across shell restarts; the 1s tick only
+// advances derived labels and performs the Friday rollover (commit the
+// session to the old week, then clear it).
 Item {
   id: root
 
@@ -15,6 +20,7 @@ Item {
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || home + "/.local/state")
     + "/omarchy/mouqot"
   readonly property string statePath: stateDir + "/state.json"
+  readonly property string tempPath: stateDir + "/.state.json.tmp"
 
   property var state: Model.defaultState()
   property int rev: 0
@@ -28,9 +34,14 @@ Item {
   // (or a genuinely missing one) is seen again.
   property bool corrupt: false
   property string corruptReason: ""
-  property bool oversized: false
   property string statOutput: ""
   property string statErrOutput: ""
+  property string readOutput: ""
+  property string readErrOutput: ""
+  // "size:mtime" signature of the last state content we acted on;
+  // the poll re-reads only when it changes.
+  property string lastSig: ""
+  property string pendingSig: ""
 
   // Tick clock. `todayKey`/`minuteKey` are strings, so they only notify
   // when the value actually changes (midnight / next minute) — derived
@@ -191,15 +202,28 @@ Item {
     root.sessionElapsedSec = root.elapsedNowSec()
   }
 
+  // UTF-8 byte length of a JS string (the capped reader counts bytes,
+  // and .length counts code units — overflow must be judged in bytes).
+  function byteLength(s) {
+    var n = 0
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i)
+      if (c < 0x80) n += 1
+      else if (c < 0x800) n += 2
+      else if (c >= 0xD800 && c < 0xDC00 && i + 1 < s.length) { n += 4; i++ }
+      else n += 3
+    }
+    return n
+  }
+
   function applyRaw(raw) {
     var text = String(raw || "")
     if (text === root.lastRaw) return
     root.lastRaw = text
-    // Backstop behind the stat gate: never buffer-parse an oversized
-    // file, and never let one reach the model.
-    if (text.length > Model.MAX_STATE_BYTES) {
+    // Backstop behind the capped reader: never parse an oversized
+    // payload, and never let one reach the model.
+    if (root.byteLength(text) > Model.MAX_STATE_BYTES) {
       root.markCorrupt("state file too large", false)
-      stateFile.path = ""
       return
     }
     if (text.trim() === "") {
@@ -219,7 +243,6 @@ Item {
     }
     root.corrupt = false
     root.corruptReason = ""
-    root.oversized = false
     root.loaded = true
     root.applyState(Model.normalizeState(parsed))
   }
@@ -232,7 +255,6 @@ Item {
     var transition = !root.corrupt
     root.corrupt = true
     root.corruptReason = String(reason || "state file problem")
-    root.oversized = root.corruptReason === "state file too large"
     root.loaded = false
     console.warn("mouqot: " + root.corruptReason
       + " — original preserved, saving paused until the state file parses again")
@@ -244,25 +266,23 @@ Item {
   }
 
   // The one case where defaults may be written: the file genuinely does
-  // not exist (stat failed, or it vanished between stat and read).
+  // not exist (stat/read reported ENOENT). Every other read failure
+  // preserves the existing state and blocks saving instead.
   function handleMissing() {
     root.corrupt = false
     root.corruptReason = ""
-    root.oversized = false
     root.loaded = true
     root.lastRaw = ""
+    root.lastSig = ""
     root.applyState(Model.normalizeState(null))
-    // Point the FileView at the (still missing) path first so the
-    // scheduled save below has somewhere to write.
-    if (stateFile.path === "") stateFile.path = root.statePath
     root.scheduleSave()
   }
 
   function startStat() {
-    if (!root.dirReady || statProc.running) return
+    if (!root.dirReady || statProc.running || readProc.running) return
     root.statOutput = ""
     root.statErrOutput = ""
-    statProc.command = ["stat", "-c", "%s", root.statePath]
+    statProc.command = ["stat", "-c", "%s:%Y", root.statePath]
     statProc.running = true
   }
 
@@ -277,14 +297,54 @@ Item {
         root.markCorrupt("cannot read state file", false)
       return
     }
-    var size = parseInt(String(root.statOutput || "").trim(), 10)
-    if (isFinite(size) && size > Model.MAX_STATE_BYTES) {
-      root.markCorrupt("state file too large", false)
-      stateFile.path = ""
+    var sig = String(root.statOutput || "").trim()
+    var size = parseInt(sig.split(":")[0], 10)
+    if (!isFinite(size)) {
+      root.markCorrupt("cannot read state file", false)
       return
     }
-    if (stateFile.path === "") stateFile.path = root.statePath
-    else stateFile.reload()
+    if (sig === root.lastSig) return
+    if (size > Model.MAX_STATE_BYTES) {
+      root.lastSig = sig
+      root.markCorrupt("state file too large", false)
+      return
+    }
+    root.startRead(sig)
+  }
+
+  // Bounded read: `head` stops after MAX_STATE_BYTES + 1 bytes, so the
+  // collector can never buffer more than that no matter how the file
+  // changed after the stat check. Overflow (more than the limit) is
+  // rejected here, before the payload reaches the parser.
+  function startRead(sig) {
+    if (readProc.running) return
+    root.pendingSig = sig
+    root.readOutput = ""
+    root.readErrOutput = ""
+    readProc.command = ["head", "-c", String(Model.MAX_STATE_BYTES + 1), "--", root.statePath]
+    readProc.running = true
+  }
+
+  function onReadResult(exitCode) {
+    if (exitCode !== 0) {
+      // ENOENT here means the file vanished between stat and read —
+      // genuinely missing. Anything else is a read error: preserve
+      // state, never seed defaults over it.
+      if (String(root.readErrOutput || "").indexOf("No such file") >= 0) {
+        root.handleMissing()
+      } else {
+        root.lastSig = root.pendingSig
+        root.markCorrupt("cannot read state file", false)
+      }
+      return
+    }
+    if (root.byteLength(root.readOutput) > Model.MAX_STATE_BYTES) {
+      root.lastSig = root.pendingSig
+      root.markCorrupt("state file too large", false)
+      return
+    }
+    root.lastSig = root.pendingSig
+    root.applyRaw(root.readOutput)
   }
 
   function scheduleSave() {
@@ -297,7 +357,11 @@ Item {
     saveTimer.stop()
     var text = JSON.stringify(root.state, null, 2) + "\n"
     root.lastRaw = text
-    stateFile.setText(text)
+    writeView.setText(text)
+    Qt.callLater(function() {
+      mvProc.command = ["mv", "--", root.tempPath, root.statePath]
+      mvProc.running = true
+    })
   }
 
   // Assign a mutated clone, bump the revision, persist. `now` flushes
@@ -317,21 +381,16 @@ Item {
     onTriggered: root.flushSave()
   }
 
-  // The FileView path starts empty on purpose: the state file is only
-  // pointed at (and therefore only buffered) after stat confirms it
-  // exists and is within MAX_STATE_BYTES. Changes re-run stat first.
+  // Write-only FileView onto the scratch temp path (started empty,
+  // pointed at tempPath once the directory exists and any stale temp
+  // was removed). It never points at the state file itself, so it can
+  // never buffer that file; the mv in flushSave publishes atomically.
   FileView {
-    id: stateFile
+    id: writeView
     path: ""
-    watchChanges: true
+    watchChanges: false
     atomicWrites: true
     printErrors: false
-    onLoaded: root.applyRaw(text())
-    onLoadFailed: {
-      // Vanished between stat and read: genuinely missing again.
-      if (root.dirReady) root.handleMissing()
-    }
-    onFileChanged: root.startStat()
   }
 
   Process {
@@ -345,6 +404,15 @@ Item {
         return
       }
       root.dirReady = true
+      rmTempProc.running = true
+    }
+  }
+
+  Process {
+    id: rmTempProc
+    command: ["rm", "-f", "--", root.tempPath]
+    onExited: function(exitCode) {
+      writeView.path = root.tempPath
       root.startStat()
     }
   }
@@ -363,6 +431,19 @@ Item {
   }
 
   Process {
+    id: readProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.readOutput = text
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.readErrOutput = text
+    }
+    onExited: function(exitCode) { root.onReadResult(exitCode) }
+  }
+
+  Process {
     id: backupProc
     onExited: function(exitCode) {
       if (exitCode !== 0)
@@ -370,16 +451,22 @@ Item {
     }
   }
 
-  // While an oversized file is rejected the FileView is unwatched (so
-  // it cannot buffer the file); poll stat so shrinking or replacing
-  // the file recovers automatically.
+  Process {
+    id: mvProc
+    onExited: function(exitCode) {
+      if (exitCode !== 0)
+        console.warn("mouqot: could not publish state file (exit " + exitCode + ")")
+    }
+  }
+
+  // Poll the stat signature: external edits, our own atomic publishes,
+  // and recovery from oversized/corrupt states are all picked up here
+  // (unchanged signatures short-circuit in onStatResult).
   Timer {
-    interval: 5000
+    interval: 2000
     running: true
     repeat: true
-    onTriggered: {
-      if (root.oversized && stateFile.path === "") root.startStat()
-    }
+    onTriggered: root.startStat()
   }
 
   // ---- tick / rollover ----------------------------------------------------

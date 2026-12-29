@@ -20,12 +20,15 @@ var MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 var TASK_COLORS = ["#7aa2f7", "#9ece6a", "#e0af68", "#bb9af7", "#f7768e", "#7dcfff"]
 
-// Aggregate bounds for retained state. The store refuses to even buffer a
-// state file larger than MAX_STATE_BYTES; normalizeState additionally
-// caps every collection so a hand-edited or runaway file cannot grow the
-// in-memory model (or the next save) without limit. History retention is
-// the most recent MAX_WEEKS_RETAINED Friday-keyed weeks (about 2 years).
-var MAX_STATE_BYTES = 1048576
+// Aggregate bounds for retained state. The store reads at most
+// MAX_STATE_BYTES + 1 bytes from disk and rejects anything larger
+// before parsing; normalizeState additionally caps every collection so
+// a hand-edited or runaway file cannot grow the in-memory model (or the
+// next save) without limit. The byte cap sits comfortably above the
+// largest state the collection caps below can serialize. History
+// retention is the most recent MAX_WEEKS_RETAINED Friday-keyed weeks
+// (about 2 years).
+var MAX_STATE_BYTES = 8388608
 var MAX_PARTITIONS = 32
 var MAX_TASKS = 256
 var MAX_SCHEDULE_SLOTS = 224

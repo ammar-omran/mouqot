@@ -71,7 +71,8 @@ All state lives in one JSON file:
 maps a Friday date to consumed seconds per task; `active` is the
 running/paused timer. Delete the file (and restart the shell) to start
 over. Hand-editing is safe — values are coerced on load, within these
-bounds: the file is size-checked (1 MiB) before it is read, at most
+bounds: reads are capped at 8 MiB + 1 byte and overflow is rejected
+before parsing, at most
 256 tasks / 32 partitions / 224 schedule slots per task are retained,
 and only the most recent 104 weeks of history (256 entries each) are
 kept.
