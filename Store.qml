@@ -21,6 +21,16 @@ Item {
   property bool loaded: false
   property bool dirReady: false
   property string lastRaw: ""
+  // Set when the on-disk state cannot be trusted (unparseable, wrong
+  // shape, oversized, or the state directory could not be created).
+  // While set, saves are blocked so recoverable data is never replaced
+  // with defaults; the panel shows a banner. Cleared when a valid file
+  // (or a genuinely missing one) is seen again.
+  property bool corrupt: false
+  property string corruptReason: ""
+  property bool oversized: false
+  property string statOutput: ""
+  property string statErrOutput: ""
 
   // Tick clock. `todayKey`/`minuteKey` are strings, so they only notify
   // when the value actually changes (midnight / next minute) — derived
@@ -185,23 +195,105 @@ Item {
     var text = String(raw || "")
     if (text === root.lastRaw) return
     root.lastRaw = text
-    var parsed = null
-    if (text.trim() !== "") {
-      try { parsed = JSON.parse(text) } catch (e) {
-        console.warn("mouqot: state file is not valid JSON, using defaults:", e)
-      }
+    // Backstop behind the stat gate: never buffer-parse an oversized
+    // file, and never let one reach the model.
+    if (text.length > Model.MAX_STATE_BYTES) {
+      root.markCorrupt("state file too large", false)
+      stateFile.path = ""
+      return
     }
+    if (text.trim() === "") {
+      root.markCorrupt("state file is empty", true)
+      return
+    }
+    var parsed = null
+    try {
+      parsed = JSON.parse(text)
+    } catch (e) {
+      root.markCorrupt("state file is not valid JSON", true)
+      return
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      root.markCorrupt("state file has an unexpected shape", true)
+      return
+    }
+    root.corrupt = false
+    root.corruptReason = ""
+    root.oversized = false
     root.loaded = true
     root.applyState(Model.normalizeState(parsed))
   }
 
+  // Enter (or stay in) the corrupt state: keep the last good in-memory
+  // state, block saves, and — for bounded files — copy the original
+  // aside first so recovery never depends on the file staying intact.
+  // Oversized files are left exactly where they are (also untouched).
+  function markCorrupt(reason, backup) {
+    var transition = !root.corrupt
+    root.corrupt = true
+    root.corruptReason = String(reason || "state file problem")
+    root.oversized = root.corruptReason === "state file too large"
+    root.loaded = false
+    console.warn("mouqot: " + root.corruptReason
+      + " — original preserved, saving paused until the state file parses again")
+    if (transition && backup) {
+      backupProc.command = ["cp", "--", root.statePath,
+        root.stateDir + "/state.json.corrupt.bak"]
+      backupProc.running = true
+    }
+  }
+
+  // The one case where defaults may be written: the file genuinely does
+  // not exist (stat failed, or it vanished between stat and read).
+  function handleMissing() {
+    root.corrupt = false
+    root.corruptReason = ""
+    root.oversized = false
+    root.loaded = true
+    root.lastRaw = ""
+    root.applyState(Model.normalizeState(null))
+    // Point the FileView at the (still missing) path first so the
+    // scheduled save below has somewhere to write.
+    if (stateFile.path === "") stateFile.path = root.statePath
+    root.scheduleSave()
+  }
+
+  function startStat() {
+    if (!root.dirReady || statProc.running) return
+    root.statOutput = ""
+    root.statErrOutput = ""
+    statProc.command = ["stat", "-c", "%s", root.statePath]
+    statProc.running = true
+  }
+
+  function onStatResult(exitCode) {
+    if (!root.dirReady) return
+    if (exitCode !== 0) {
+      // Only a genuine ENOENT is a fresh install. Any other stat
+      // failure (permissions, IO errors) must not seed defaults.
+      if (String(root.statErrOutput || "").indexOf("No such file") >= 0)
+        root.handleMissing()
+      else
+        root.markCorrupt("cannot read state file", false)
+      return
+    }
+    var size = parseInt(String(root.statOutput || "").trim(), 10)
+    if (isFinite(size) && size > Model.MAX_STATE_BYTES) {
+      root.markCorrupt("state file too large", false)
+      stateFile.path = ""
+      return
+    }
+    if (stateFile.path === "") stateFile.path = root.statePath
+    else stateFile.reload()
+  }
+
   function scheduleSave() {
-    if (!root.loaded || !root.dirReady) return
+    if (!root.loaded || !root.dirReady || root.corrupt) return
     saveTimer.restart()
   }
 
   function flushSave() {
-    if (!root.loaded || !root.dirReady) return
+    if (!root.loaded || !root.dirReady || root.corrupt) return
     saveTimer.stop()
     var text = JSON.stringify(root.state, null, 2) + "\n"
     root.lastRaw = text
@@ -225,45 +317,68 @@ Item {
     onTriggered: root.flushSave()
   }
 
+  // The FileView path starts empty on purpose: the state file is only
+  // pointed at (and therefore only buffered) after stat confirms it
+  // exists and is within MAX_STATE_BYTES. Changes re-run stat first.
   FileView {
     id: stateFile
-    path: root.statePath
+    path: ""
     watchChanges: true
     atomicWrites: true
     printErrors: false
     onLoaded: root.applyRaw(text())
     onLoadFailed: {
-      if (!root.loaded) {
-        root.loaded = true
-        root.applyState(Model.normalizeState(null))
-        root.scheduleSave()
-      }
+      // Vanished between stat and read: genuinely missing again.
+      if (root.dirReady) root.handleMissing()
     }
-    onFileChanged: reload()
+    onFileChanged: root.startStat()
   }
 
   Process {
     id: mkdirProc
     command: ["mkdir", "-p", root.stateDir]
     onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        // A failed mkdir is not a fresh install: block saves and say so
+        // instead of seeding defaults over whatever may be there.
+        root.markCorrupt("cannot create state directory", false)
+        return
+      }
       root.dirReady = true
-      stateFile.reload()
-      // If nothing loaded shortly after the directory appeared, the file
-      // genuinely does not exist yet: persist the seeded defaults.
-      initTimer.restart()
+      root.startStat()
     }
   }
 
+  Process {
+    id: statProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.statOutput = text
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.statErrOutput = text
+    }
+    onExited: function(exitCode) { root.onStatResult(exitCode) }
+  }
+
+  Process {
+    id: backupProc
+    onExited: function(exitCode) {
+      if (exitCode !== 0)
+        console.warn("mouqot: could not back up corrupt state file (exit " + exitCode + ")")
+    }
+  }
+
+  // While an oversized file is rejected the FileView is unwatched (so
+  // it cannot buffer the file); poll stat so shrinking or replacing
+  // the file recovers automatically.
   Timer {
-    id: initTimer
-    interval: 400
-    repeat: false
+    interval: 5000
+    running: true
+    repeat: true
     onTriggered: {
-      if (!root.loaded) {
-        root.loaded = true
-        root.applyState(Model.normalizeState(null))
-      }
-      root.scheduleSave()
+      if (root.oversized && stateFile.path === "") root.startStat()
     }
   }
 

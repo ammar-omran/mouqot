@@ -70,7 +70,18 @@ All state lives in one JSON file:
 `tasks` + `partitions` are the reusable templates; `weeks[weekKey]`
 maps a Friday date to consumed seconds per task; `active` is the
 running/paused timer. Delete the file (and restart the shell) to start
-over. Hand-editing is safe — values are coerced on load.
+over. Hand-editing is safe — values are coerced on load, within these
+bounds: the file is size-checked (1 MiB) before it is read, at most
+256 tasks / 32 partitions / 224 schedule slots per task are retained,
+and only the most recent 104 weeks of history (256 entries each) are
+kept.
+
+If the file is malformed, the wrong shape, oversized, or its directory
+cannot be created, Mouqot does **not** fall back to defaults: the
+original is preserved (bounded corrupt files are also copied to
+`state.json.corrupt.bak`), saving pauses, and the panel
+shows a banner. Fix or replace the file and Mouqot recovers
+automatically; remove it to deliberately start over.
 
 ## IPC & keybinding
 

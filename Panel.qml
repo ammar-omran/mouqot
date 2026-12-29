@@ -383,6 +383,32 @@ Panel {
               }
             }
 
+            // State-file problem: the original is preserved and saving
+            // is paused; Mouqot recovers automatically once the file
+            // parses again (or is removed to start fresh).
+            Rectangle {
+              visible: root.store && root.store.corrupt
+              width: parent.width
+              implicitHeight: corruptText.implicitHeight + Style.space(12)
+              height: implicitHeight
+              radius: Style.cornerRadius
+              color: Util.alpha(root.urgent, 0.14)
+              Text {
+                id: corruptText
+                anchors.centerIn: parent
+                width: parent.width - Style.space(20)
+                textFormat: Text.PlainText
+                text: "State file problem (" + (root.store ? root.store.corruptReason : "")
+                  + ") — the original is preserved and changes are not being saved. "
+                  + "Fix or replace the state file and Mouqot will recover automatically."
+                color: root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
+              }
+            }
+
             // Week progress summary.
             Column {
               width: parent.width

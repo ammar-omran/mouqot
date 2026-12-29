@@ -20,6 +20,20 @@ var MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 var TASK_COLORS = ["#7aa2f7", "#9ece6a", "#e0af68", "#bb9af7", "#f7768e", "#7dcfff"]
 
+// Aggregate bounds for retained state. The store refuses to even buffer a
+// state file larger than MAX_STATE_BYTES; normalizeState additionally
+// caps every collection so a hand-edited or runaway file cannot grow the
+// in-memory model (or the next save) without limit. History retention is
+// the most recent MAX_WEEKS_RETAINED Friday-keyed weeks (about 2 years).
+var MAX_STATE_BYTES = 1048576
+var MAX_PARTITIONS = 32
+var MAX_TASKS = 256
+var MAX_SCHEDULE_SLOTS = 224
+var MAX_WEEK_ENTRIES = 256
+var MAX_WEEKS_RETAINED = 104
+var MAX_WEEKLY_SEC = 60480 * 60
+var MAX_ID_LEN = 64
+
 function newId(prefix) {
   return String(prefix || "id") + "-" + Date.now().toString(36)
     + Math.floor(Math.random() * 1e9).toString(36)
@@ -297,10 +311,15 @@ function normalizeState(raw) {
 
   if (Array.isArray(raw.partitions)) {
     state.partitions = []
-    for (var i = 0; i < raw.partitions.length; i++) {
+    var seenPartitionIds = {}
+    var partitionLimit = Math.min(raw.partitions.length, MAX_PARTITIONS)
+    for (var i = 0; i < partitionLimit; i++) {
       var p = raw.partitions[i] || {}
+      var pid = String(p.id || newId("p")).slice(0, MAX_ID_LEN)
+      if (seenPartitionIds[pid]) continue
+      seenPartitionIds[pid] = true
       state.partitions.push({
-        id: String(p.id || newId("p")),
+        id: pid,
         name: String(p.name || "Partition").slice(0, 40),
         start: parseHM(p.start) >= 0 ? String(p.start) : "06:00",
         end: parseHM(p.end) >= 0 ? String(p.end) : "12:00"
@@ -312,23 +331,28 @@ function normalizeState(raw) {
 
   state.tasks = []
   if (Array.isArray(raw.tasks)) {
-    for (var j = 0; j < raw.tasks.length; j++) {
+    var seenTaskIds = {}
+    for (var j = 0; j < raw.tasks.length && state.tasks.length < MAX_TASKS; j++) {
       var t = raw.tasks[j] || {}
       if (!t.id || !String(t.name || "").trim()) continue
+      var taskId = String(t.id).slice(0, MAX_ID_LEN)
+      if (seenTaskIds[taskId]) continue
+      seenTaskIds[taskId] = true
       var schedule = []
       var seenSlot = {}
       var rawSchedule = Array.isArray(t.schedule) ? t.schedule : []
-      for (var s = 0; s < rawSchedule.length; s++) {
+      var scheduleLimit = Math.min(rawSchedule.length, MAX_SCHEDULE_SLOTS * 2)
+      for (var s = 0; s < scheduleLimit && schedule.length < MAX_SCHEDULE_SLOTS; s++) {
         var slot = rawSchedule[s] || {}
         var day = clampInt(slot.day, 0, 6, -1)
-        var pid = String(slot.partitionId || "")
+        var pid = String(slot.partitionId || "").slice(0, MAX_ID_LEN)
         var key = day + "|" + pid
         if (day < 0 || !partitionIds[pid] || seenSlot[key]) continue
         seenSlot[key] = true
         schedule.push({ day: day, partitionId: pid })
       }
       state.tasks.push({
-        id: String(t.id),
+        id: taskId,
         name: String(t.name).slice(0, 80),
         weeklyMinutes: clampInt(t.weeklyMinutes, 0, 60480, 0),
         colorIndex: clampInt(t.colorIndex, 0, TASK_COLORS.length - 1, 0),
@@ -339,13 +363,28 @@ function normalizeState(raw) {
 
   state.weeks = {}
   if (raw.weeks && typeof raw.weeks === "object") {
-    for (var weekKey in raw.weeks) {
+    // Retain only the most recent weeks: yyyy-mm-dd keys sort
+    // chronologically as plain strings.
+    var weekKeys = []
+    for (var candidateKey in raw.weeks) {
+      if (parseKey(candidateKey)) weekKeys.push(candidateKey)
+    }
+    weekKeys.sort()
+    var retainedKeys = weekKeys.slice(Math.max(0, weekKeys.length - MAX_WEEKS_RETAINED))
+    for (var w = 0; w < retainedKeys.length; w++) {
+      var weekKey = retainedKeys[w]
       var week = raw.weeks[weekKey]
-      if (!week || typeof week !== "object" || !parseKey(weekKey)) continue
+      if (!week || typeof week !== "object") continue
       var clean = {}
+      var entryCount = 0
       for (var taskId in week) {
-        var secs = Math.max(0, Math.floor(Number(week[taskId]) || 0))
-        if (secs > 0) clean[taskId] = secs
+        if (entryCount >= MAX_WEEK_ENTRIES) break
+        var secs = Math.min(MAX_WEEKLY_SEC,
+          Math.max(0, Math.floor(Number(week[taskId]) || 0)))
+        if (secs > 0) {
+          clean[String(taskId).slice(0, MAX_ID_LEN)] = secs
+          entryCount++
+        }
       }
       state.weeks[weekKey] = clean
     }
@@ -356,10 +395,10 @@ function normalizeState(raw) {
   if (a && a.taskId) {
     var known = false
     for (var k = 0; k < state.tasks.length; k++)
-      if (state.tasks[k].id === String(a.taskId)) known = true
+      if (state.tasks[k].id === String(a.taskId).slice(0, MAX_ID_LEN)) known = true
     if (known) {
       state.active = {
-        taskId: String(a.taskId),
+        taskId: String(a.taskId).slice(0, MAX_ID_LEN),
         startedAt: isFinite(Number(a.startedAt)) && Number(a.startedAt) > 0
           ? Math.floor(Number(a.startedAt)) : null,
         accumulatedSec: Math.max(0, Math.floor(Number(a.accumulatedSec) || 0)),
