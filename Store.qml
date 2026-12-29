@@ -445,15 +445,22 @@ Item {
       return
     }
     // Under the lock: a missing file publishes freely; an existing
-    // file must first validate (bounded read parses as a JSON object,
-    // with jq fail-closed if unavailable) — only then is its gen
-    // (legacy files without one count as 0) compared to the base.
-    // Unreadable/malformed/oversized current state aborts with exit 4
-    // and is left exactly as found.
+    // file must first validate — one bounded read of at most the byte
+    // cap (overflow rejected by size, before parsing), containing
+    // exactly one JSON object (jq -s fails closed on any parse error
+    // anywhere in the stream, so a gen printed before a later failure
+    // never counts). Only then is its gen (legacy files without one
+    // count as 0) compared to the base. Anything else aborts with
+    // exit 4 and leaves the file exactly as found.
     publishProc.command = ["flock", "-x", root.lockPath, "sh", "-c",
       "if [ ! -e \"$1\" ]; then mv -- \"$2\" \"$1\"; else "
-      + "cur=$(head -c " + (Model.MAX_STATE_BYTES + 1) + " -- \"$1\" 2>/dev/null | jq -r 'if type==\"object\" then (.gen // 0) else empty end' 2>/dev/null); "
-      + "if [ -z \"$cur\" ]; then rm -f -- \"$2\"; exit 4; fi; "
+      + "tmp=$(mktemp) || { rm -f -- \"$2\"; exit 4; }; "
+      + "head -c " + (Model.MAX_STATE_BYTES + 1) + " -- \"$1\" > \"$tmp\" 2>/dev/null || { rm -f -- \"$tmp\" \"$2\"; exit 4; }; "
+      + "n=$(wc -c < \"$tmp\"); "
+      + "if [ \"$n\" -gt " + Model.MAX_STATE_BYTES + " ]; then rm -f -- \"$tmp\" \"$2\"; exit 4; fi; "
+      + "cur=$(jq -se -r 'if length==1 and (.[0]|type==\"object\") then (.[0].gen // 0) else empty end' \"$tmp\" 2>/dev/null); st=$?; "
+      + "rm -f -- \"$tmp\"; "
+      + "if [ $st -ne 0 ] || [ -z \"$cur\" ]; then rm -f -- \"$2\"; exit 4; fi; "
       + "if [ \"$cur\" = \"$3\" ]; then mv -- \"$2\" \"$1\"; else rm -f -- \"$2\"; exit 3; fi; fi",
       "_", root.statePath, item.staging, String(item.baseGen)]
     publishProc.running = true
